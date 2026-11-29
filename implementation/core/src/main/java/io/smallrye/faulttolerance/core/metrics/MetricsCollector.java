@@ -7,14 +7,17 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import io.smallrye.faulttolerance.api.CircuitBreakerState;
 import io.smallrye.faulttolerance.core.Completer;
+import io.smallrye.faulttolerance.core.DelegatingStrategy;
 import io.smallrye.faulttolerance.core.FaultToleranceContext;
 import io.smallrye.faulttolerance.core.FaultToleranceStrategy;
 import io.smallrye.faulttolerance.core.Future;
 import io.smallrye.faulttolerance.core.bulkhead.BulkheadEvents;
+import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreaker;
 import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreakerEvents;
 import io.smallrye.faulttolerance.core.fallback.FallbackEvents;
 import io.smallrye.faulttolerance.core.rate.limit.RateLimitEvents;
 import io.smallrye.faulttolerance.core.retry.RetryEvents;
+import io.smallrye.faulttolerance.core.time.TimeSource;
 import io.smallrye.faulttolerance.core.timeout.TimeoutEvents;
 
 public class MetricsCollector<V> implements FaultToleranceStrategy<V> {
@@ -26,6 +29,7 @@ public class MetricsCollector<V> implements FaultToleranceStrategy<V> {
     private final boolean hasRateLimit;
     private final boolean hasRetry;
     private final boolean hasTimeout;
+    private final TimeSource timeSource;
 
     // per-invocation metric values are stored in local variables in the `registerMetrics` method
     // shared metric values (for stateful fault tolerance strategies) are stored in fields below
@@ -33,6 +37,8 @@ public class MetricsCollector<V> implements FaultToleranceStrategy<V> {
     // circuit breaker
 
     private volatile CircuitBreakerTimes cbTimes;
+    // last accepted state change sequence; events with a lower or equal sequence are discarded
+    private long lastObservedStateChangeSequence;
 
     // bulkhead
 
@@ -40,6 +46,11 @@ public class MetricsCollector<V> implements FaultToleranceStrategy<V> {
     private final AtomicLong waitingExecutions = new AtomicLong();
 
     public MetricsCollector(FaultToleranceStrategy<V> delegate, MetricsRecorder metrics, MeteredOperation operation) {
+        this(delegate, metrics, operation, TimeSource.SYSTEM);
+    }
+
+    public MetricsCollector(FaultToleranceStrategy<V> delegate, MetricsRecorder metrics, MeteredOperation operation,
+            TimeSource timeSource) {
         this.delegate = delegate;
         this.metrics = metrics;
         this.mayBeAsync = operation.mayBeAsynchronous();
@@ -48,21 +59,39 @@ public class MetricsCollector<V> implements FaultToleranceStrategy<V> {
         this.hasRateLimit = operation.hasRateLimit();
         this.hasRetry = operation.hasRetry();
         this.hasTimeout = operation.hasTimeout();
+        this.timeSource = checkNotNullTimeSource(timeSource);
 
         this.cbTimes = new CircuitBreakerTimes(CircuitBreakerState.CLOSED,
-                System.nanoTime(), 0, 0, 0);
+                this.timeSource.nanoTime(), 0, 0, 0);
 
         if (hasCircuitBreaker) {
+            // The circuit breaker is an invocation-independent source of state changes.
+            // It is located by walking the strategy chain inwards; between this collector
+            // and the circuit breaker, there can only be a Fallback and/or a Retry, both of
+            // which implement DelegatingStrategy. This ordering invariant must be preserved
+            // by all strategy chain builders. The circuit breaker may also be absent when
+            // fault tolerance (or just the circuit breaker) is disabled through configuration,
+            // in which case circuit breaker metrics simply stay at their defaults.
+            CircuitBreaker<?> circuitBreaker = findCircuitBreaker(this.delegate);
+            if (circuitBreaker != null) {
+                CircuitBreaker.StateSnapshot snapshot = circuitBreaker
+                        .addStateChangeListener(this::onCircuitBreakerStateChange);
+                this.lastObservedStateChangeSequence = snapshot.sequence();
+                CircuitBreakerState initialState = CircuitBreaker.toApiState(snapshot.currentState());
+                this.cbTimes = new CircuitBreakerTimes(initialState,
+                        this.timeSource.nanoTime(), 0, 0, 0);
+            }
+
             metrics.registerCircuitBreakerIsClosed(() -> cbTimes.currentState == CircuitBreakerState.CLOSED);
             metrics.registerCircuitBreakerIsOpen(() -> cbTimes.currentState == CircuitBreakerState.OPEN);
             metrics.registerCircuitBreakerIsHalfOpen(() -> cbTimes.currentState == CircuitBreakerState.HALF_OPEN);
 
             metrics.registerCircuitBreakerTimeSpentInClosed(
-                    () -> cbTimes.timeInState(CircuitBreakerState.CLOSED));
+                    () -> cbTimes.timeInState(CircuitBreakerState.CLOSED, timeSource.nanoTime()));
             metrics.registerCircuitBreakerTimeSpentInOpen(
-                    () -> cbTimes.timeInState(CircuitBreakerState.OPEN));
+                    () -> cbTimes.timeInState(CircuitBreakerState.OPEN, timeSource.nanoTime()));
             metrics.registerCircuitBreakerTimeSpentInHalfOpen(
-                    () -> cbTimes.timeInState(CircuitBreakerState.HALF_OPEN));
+                    () -> cbTimes.timeInState(CircuitBreakerState.HALF_OPEN, timeSource.nanoTime()));
         }
 
         if (hasBulkhead) {
@@ -71,6 +100,26 @@ public class MetricsCollector<V> implements FaultToleranceStrategy<V> {
                 metrics.registerBulkheadExecutionsWaiting(waitingExecutions::get);
             }
         }
+    }
+
+    private static TimeSource checkNotNullTimeSource(TimeSource timeSource) {
+        if (timeSource == null) {
+            throw new IllegalArgumentException("Time source must be set");
+        }
+        return timeSource;
+    }
+
+    private static CircuitBreaker<?> findCircuitBreaker(FaultToleranceStrategy<?> strategy) {
+        FaultToleranceStrategy<?> current = strategy;
+        while (!(current instanceof CircuitBreaker)) {
+            if (current instanceof DelegatingStrategy delegating) {
+                current = delegating.delegate();
+            } else {
+                // no circuit breaker in the strategy chain (e.g. circuit breaker disabled through config)
+                return null;
+            }
+        }
+        return (CircuitBreaker<?>) current;
     }
 
     @Override
@@ -154,23 +203,6 @@ public class MetricsCollector<V> implements FaultToleranceStrategy<V> {
         if (hasCircuitBreaker) {
             ctx.registerEventHandler(CircuitBreakerEvents.Finished.class,
                     event -> metrics.circuitBreakerFinished(event.result));
-            ctx.registerEventHandler(CircuitBreakerEvents.StateTransition.class, event -> {
-                CircuitBreakerTimes current = cbTimes;
-                long now = System.nanoTime();
-                long elapsed = now - current.currentStateStart;
-                cbTimes = switch (event.targetState) {
-                    case CLOSED -> new CircuitBreakerTimes(CircuitBreakerState.CLOSED,
-                            now, current.closedTime, current.openTime, current.halfOpenTime + elapsed);
-                    case OPEN -> new CircuitBreakerTimes(CircuitBreakerState.OPEN,
-                            now, current.closedTime + elapsed, current.openTime, current.halfOpenTime);
-                    case HALF_OPEN -> new CircuitBreakerTimes(CircuitBreakerState.HALF_OPEN,
-                            now, current.closedTime, current.openTime + elapsed, current.halfOpenTime);
-                };
-
-                if (event.targetState == CircuitBreakerState.OPEN) {
-                    metrics.circuitBreakerMovedToOpen();
-                }
-            });
         }
 
         // bulkhead
@@ -208,19 +240,52 @@ public class MetricsCollector<V> implements FaultToleranceStrategy<V> {
         }
     }
 
+    // invocation-independent circuit breaker state change listener;
+    // the circuit breaker serializes notifications, this synchronized method is only
+    // defensive and also guards the monotonic sequence check
+    private synchronized void onCircuitBreakerStateChange(CircuitBreaker.StateChange event) {
+        if (event.sequence() <= lastObservedStateChangeSequence) {
+            // discard a stale notification
+            return;
+        }
+        lastObservedStateChangeSequence = event.sequence();
+
+        CircuitBreakerTimes current = cbTimes;
+        long now = timeSource.nanoTime();
+        long elapsed = now - current.currentStateStart;
+
+        // attribute the elapsed time to the REAL previous state
+        long closedTime = current.closedTime;
+        long openTime = current.openTime;
+        long halfOpenTime = current.halfOpenTime;
+        switch (event.previousState()) {
+            case CircuitBreaker.STATE_CLOSED -> closedTime += elapsed;
+            case CircuitBreaker.STATE_OPEN -> openTime += elapsed;
+            case CircuitBreaker.STATE_HALF_OPEN -> halfOpenTime += elapsed;
+            default -> throw new IllegalStateException("Unknown circuit breaker state " + event.previousState());
+        }
+
+        CircuitBreakerState newState = CircuitBreaker.toApiState(event.currentState());
+        cbTimes = new CircuitBreakerTimes(newState, now, closedTime, openTime, halfOpenTime);
+
+        if (newState == CircuitBreakerState.OPEN) {
+            metrics.circuitBreakerMovedToOpen();
+        }
+    }
+
     private record CircuitBreakerTimes(CircuitBreakerState currentState,
             long currentStateStart,
             long closedTime,
             long openTime,
             long halfOpenTime) {
-        long timeInState(CircuitBreakerState measuredState) {
+        long timeInState(CircuitBreakerState measuredState, long now) {
             long accumulated = switch (measuredState) {
                 case CLOSED -> closedTime;
                 case OPEN -> openTime;
                 case HALF_OPEN -> halfOpenTime;
             };
             return currentState == measuredState
-                    ? accumulated + (System.nanoTime() - currentStateStart)
+                    ? accumulated + (now - currentStateStart)
                     : accumulated;
         }
     }

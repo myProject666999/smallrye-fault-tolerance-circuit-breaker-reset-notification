@@ -38,7 +38,6 @@ import io.smallrye.faulttolerance.core.async.SyncAsyncSplit;
 import io.smallrye.faulttolerance.core.async.ThreadOffload;
 import io.smallrye.faulttolerance.core.bulkhead.Bulkhead;
 import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreaker;
-import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreakerEvents;
 import io.smallrye.faulttolerance.core.fallback.Fallback;
 import io.smallrye.faulttolerance.core.fallback.FallbackFunction;
 import io.smallrye.faulttolerance.core.invocation.AsyncSupport;
@@ -59,6 +58,7 @@ import io.smallrye.faulttolerance.core.retry.ThreadSleepDelay;
 import io.smallrye.faulttolerance.core.retry.TimerDelay;
 import io.smallrye.faulttolerance.core.stopwatch.SystemStopwatch;
 import io.smallrye.faulttolerance.core.timeout.Timeout;
+import io.smallrye.faulttolerance.core.util.Callbacks;
 import io.smallrye.faulttolerance.core.util.ExceptionDecision;
 
 public class GuardImpl implements Guard {
@@ -210,17 +210,12 @@ public class GuardImpl implements Guard {
         }
 
         final EventHandlers buildEventHandlers() {
-            Consumer<CircuitBreakerEvents.StateTransition> cbMaintenanceEventHandler = null;
-            if (circuitBreakerBuilder != null && circuitBreakerBuilder.name != null) {
-                cbMaintenanceEventHandler = eagerDependencies.cbMaintenance()
-                        .stateTransitionEventHandler(circuitBreakerBuilder.name);
-            }
+            // the circuit breaker `onStateChange` callback is attached directly to the circuit
+            // breaker in `buildStrategy`, because it must also observe state changes triggered by reset()
             return new EventHandlers(
                     bulkheadBuilder != null ? bulkheadBuilder.onAccepted : null,
                     bulkheadBuilder != null ? bulkheadBuilder.onRejected : null,
                     bulkheadBuilder != null ? bulkheadBuilder.onFinished : null,
-                    cbMaintenanceEventHandler,
-                    circuitBreakerBuilder != null ? circuitBreakerBuilder.onStateChange : null,
                     circuitBreakerBuilder != null ? circuitBreakerBuilder.onSuccess : null,
                     circuitBreakerBuilder != null ? circuitBreakerBuilder.onFailure : null,
                     circuitBreakerBuilder != null ? circuitBreakerBuilder.onPrevented : null,
@@ -284,6 +279,12 @@ public class GuardImpl implements Guard {
                 if (circuitBreakerBuilder.name != null) {
                     CircuitBreaker<?> circuitBreaker = (CircuitBreaker<?>) result;
                     eagerDependencies.cbMaintenance().register(circuitBreakerBuilder.name, circuitBreaker);
+                }
+
+                if (circuitBreakerBuilder.onStateChange != null) {
+                    Consumer<CircuitBreakerState> onStateChange = Callbacks.wrap(circuitBreakerBuilder.onStateChange);
+                    ((CircuitBreaker<?>) result).addStateChangeListener(
+                            event -> onStateChange.accept(CircuitBreaker.toApiState(event.currentState())));
                 }
             }
 

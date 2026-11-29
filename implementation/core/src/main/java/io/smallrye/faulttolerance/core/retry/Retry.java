@@ -11,6 +11,7 @@ import java.util.function.Supplier;
 import org.eclipse.microprofile.faulttolerance.exceptions.FaultToleranceException;
 
 import io.smallrye.faulttolerance.core.Completer;
+import io.smallrye.faulttolerance.core.DelegatingStrategy;
 import io.smallrye.faulttolerance.core.FailureContext;
 import io.smallrye.faulttolerance.core.FaultToleranceContext;
 import io.smallrye.faulttolerance.core.FaultToleranceStrategy;
@@ -20,7 +21,7 @@ import io.smallrye.faulttolerance.core.stopwatch.Stopwatch;
 import io.smallrye.faulttolerance.core.util.ExceptionDecision;
 import io.smallrye.faulttolerance.core.util.ResultDecision;
 
-public class Retry<V> implements FaultToleranceStrategy<V> {
+public class Retry<V> implements FaultToleranceStrategy<V>, DelegatingStrategy {
     private final FaultToleranceStrategy<V> delegate;
     private final String description;
 
@@ -57,6 +58,11 @@ public class Retry<V> implements FaultToleranceStrategy<V> {
         this.asyncDelayBetweenRetries = checkNotNull(asyncDelayBetweenRetries, "Asynchronous delay must be set");
         this.stopwatch = checkNotNull(stopwatch, "Stopwatch must be set");
         this.beforeRetry = beforeRetry;
+    }
+
+    @Override
+    public FaultToleranceStrategy<?> delegate() {
+        return delegate;
     }
 
     @Override

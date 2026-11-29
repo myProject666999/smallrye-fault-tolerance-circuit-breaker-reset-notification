@@ -11,7 +11,6 @@ import java.util.function.Predicate;
 import io.smallrye.faulttolerance.api.CircuitBreakerMaintenance;
 import io.smallrye.faulttolerance.api.CircuitBreakerState;
 import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreaker;
-import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreakerEvents;
 import io.smallrye.faulttolerance.core.util.Callbacks;
 
 public class BasicCircuitBreakerMaintenanceImpl implements CircuitBreakerMaintenance {
@@ -39,6 +38,19 @@ public class BasicCircuitBreakerMaintenanceImpl implements CircuitBreakerMainten
         if (previous != null) {
             throw new IllegalStateException("Circuit breaker already exists: " + circuitBreakerName);
         }
+
+        // a single invocation-independent listener per circuit breaker; it fans out to all
+        // callbacks registered for the name, including callbacks registered later, and also
+        // observes state changes triggered by reset() / resetAll()
+        circuitBreaker.addStateChangeListener(event -> {
+            CircuitBreakerState targetState = CircuitBreaker.toApiState(event.currentState());
+            Collection<Consumer<CircuitBreakerState>> callbacks = stateChangeCallbacks.get(circuitBreakerName);
+            if (callbacks != null) {
+                for (Consumer<CircuitBreakerState> callback : callbacks) {
+                    callback.accept(targetState);
+                }
+            }
+        });
     }
 
     @Override
@@ -53,13 +65,7 @@ public class BasicCircuitBreakerMaintenanceImpl implements CircuitBreakerMainten
             return CircuitBreakerState.CLOSED;
         }
 
-        int currentState = circuitBreaker.currentState();
-        return switch (currentState) {
-            case CircuitBreaker.STATE_CLOSED -> CircuitBreakerState.CLOSED;
-            case CircuitBreaker.STATE_OPEN -> CircuitBreakerState.OPEN;
-            case CircuitBreaker.STATE_HALF_OPEN -> CircuitBreakerState.HALF_OPEN;
-            default -> throw new IllegalStateException("Unknown circuit breaker state " + currentState);
-        };
+        return CircuitBreaker.toApiState(circuitBreaker.currentState());
     }
 
     @Override
@@ -70,18 +76,6 @@ public class BasicCircuitBreakerMaintenanceImpl implements CircuitBreakerMainten
 
         stateChangeCallbacks.computeIfAbsent(name, ignored -> new CopyOnWriteArrayList<>())
                 .add(Callbacks.wrap(callback));
-    }
-
-    public Consumer<CircuitBreakerEvents.StateTransition> stateTransitionEventHandler(String name) {
-        return stateTransition -> {
-            CircuitBreakerState targetState = stateTransition.targetState;
-            Collection<Consumer<CircuitBreakerState>> callbacks = stateChangeCallbacks.get(name);
-            if (callbacks != null) {
-                for (Consumer<CircuitBreakerState> callback : callbacks) {
-                    callback.accept(targetState);
-                }
-            }
-        };
     }
 
     @Override

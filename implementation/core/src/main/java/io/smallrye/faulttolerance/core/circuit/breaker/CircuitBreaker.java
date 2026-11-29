@@ -4,11 +4,17 @@ import static io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreakerLogg
 import static io.smallrye.faulttolerance.core.util.Preconditions.check;
 import static io.smallrye.faulttolerance.core.util.Preconditions.checkNotNull;
 
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 
 import org.eclipse.microprofile.faulttolerance.exceptions.CircuitBreakerOpenException;
 
+import io.smallrye.faulttolerance.api.CircuitBreakerState;
 import io.smallrye.faulttolerance.core.Completer;
 import io.smallrye.faulttolerance.core.FaultToleranceContext;
 import io.smallrye.faulttolerance.core.FaultToleranceStrategy;
@@ -35,6 +41,12 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
     private final Timer timer;
 
     private final AtomicReference<State> state;
+
+    // invocation-independent observers; they see all state changes, including those triggered by `reset()`
+    private final List<StateChangeListener> stateChangeListeners = new CopyOnWriteArrayList<>();
+    private final AtomicLong stateChangeSequence = new AtomicLong(0);
+    // serializes listener registration (with a state snapshot) against listener notification
+    private final Lock notificationLock = new ReentrantLock();
 
     public CircuitBreaker(FaultToleranceStrategy<V> delegate, String description, ExceptionDecision exceptionDecision,
             long delayInMillis, int requestVolumeThreshold, double failureRatio, int successThreshold,
@@ -104,7 +116,7 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
                 : state.rollingWindow.recordFailure();
         if (failureThresholdReached) {
             LOG.trace("Failure threshold reached, circuit breaker moving to open");
-            toOpen(ctx, state);
+            toOpen(state);
         }
     }
 
@@ -116,7 +128,7 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
             return Future.ofError(new CircuitBreakerOpenException(description + " circuit breaker is open"));
         } else {
             LOG.trace("Delay elapsed synchronously, circuit breaker moving to half-open");
-            toHalfOpen(ctx, state);
+            toHalfOpen(state);
             // start over to re-read current state; no hard guarantee that it's HALF_OPEN at this point
             // this is the only place where `state` can be dereferenced!
             // it must be passed through as a parameter to all the state methods,
@@ -167,29 +179,29 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
             int successes = state.consecutiveSuccesses.incrementAndGet();
             if (successes >= successThreshold) {
                 LOG.trace("Success threshold reached, circuit breaker moving to closed");
-                toClosed(ctx, state);
+                toClosed(state);
             }
         } else {
             LOG.trace("Failure while in half-open, circuit breaker moving to open");
-            toOpen(ctx, state);
+            toOpen(state);
         }
     }
 
-    void toClosed(FaultToleranceContext<V> ctx, State state) {
+    void toClosed(State state) {
         State newState = State.closed(rollingWindowSize, failureThreshold);
         boolean moved = this.state.compareAndSet(state, newState);
 
         if (moved) {
-            ctx.fireEvent(CircuitBreakerEvents.StateTransition.TO_CLOSED);
+            notifyStateChange(state.id, STATE_CLOSED);
         }
     }
 
-    void toOpen(FaultToleranceContext<V> ctx, State state) {
+    void toOpen(State state) {
         State newState = State.open(stopwatch);
         boolean moved = this.state.compareAndSet(state, newState);
 
         if (moved) {
-            ctx.fireEvent(CircuitBreakerEvents.StateTransition.TO_OPEN);
+            notifyStateChange(state.id, STATE_OPEN);
 
             // this is not necessary for correct functioning of the circuit breaker itself, because
             // all the necessary state transitions happen synchronously (during invocations)
@@ -202,22 +214,22 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
             //    changing the state, but that doesn't pose a problem, because it is an atomic CAS
             // 2. there's some overhead from having both synchronous and asynchronous state changes,
             //    but it's minuscule (see what `toHalfOpen` does)
-            // 3. this asynchronous state transition fires the event to an _old_ `InvocationContext`,
-            //    so if there's an event handler registered _after_ this circuit breaker invocation,
-            //    it will _not_ be called (I don't think that's a problem, frankly)
+            // 3. the asynchronous state transition is delivered to invocation-independent
+            //    state change listeners, so any listener registered before the timer task runs
+            //    will be called
             timer.schedule(delayInMillis, () -> {
                 LOG.trace("Delay elapsed asynchronously, circuit breaker moving to half-open");
-                toHalfOpen(ctx, newState);
+                toHalfOpen(newState);
             });
         }
     }
 
-    void toHalfOpen(FaultToleranceContext<V> ctx, State state) {
+    void toHalfOpen(State state) {
         State newState = State.halfOpen();
         boolean moved = this.state.compareAndSet(state, newState);
 
         if (moved) {
-            ctx.fireEvent(CircuitBreakerEvents.StateTransition.TO_HALF_OPEN);
+            notifyStateChange(state.id, STATE_HALF_OPEN);
         }
     }
 
@@ -252,6 +264,89 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
         }
     }
 
+    // invocation-independent state change listeners
+
+    /**
+     * A listener of circuit breaker state changes. The listener must be fast and non-blocking
+     * and must not throw an exception. Any exception thrown by a listener is swallowed,
+     * so that one failing listener doesn't affect other listeners or the circuit breaker itself.
+     */
+    @FunctionalInterface
+    public interface StateChangeListener {
+        void onStateChange(StateChange event);
+    }
+
+    /**
+     * An immutable snapshot of a single circuit breaker state change.
+     *
+     * @param sequence monotonically increasing sequence number of the state change, starting from 1
+     * @param previousState one of {@link #STATE_CLOSED}, {@link #STATE_OPEN}, {@link #STATE_HALF_OPEN}
+     * @param currentState one of {@link #STATE_CLOSED}, {@link #STATE_OPEN}, {@link #STATE_HALF_OPEN}
+     */
+    public record StateChange(long sequence, int previousState, int currentState) {
+    }
+
+    /**
+     * An immutable snapshot of the circuit breaker state at the time a {@link StateChangeListener}
+     * is registered. Any subsequent state change has a sequence greater than {@code sequence}.
+     *
+     * @param sequence last sequence number assigned before the listener was registered, 0 if no state change happened yet
+     * @param currentState one of {@link #STATE_CLOSED}, {@link #STATE_OPEN}, {@link #STATE_HALF_OPEN}
+     */
+    public record StateSnapshot(long sequence, int currentState) {
+    }
+
+    /**
+     * Registers an invocation-independent {@code listener} of state changes and atomically returns
+     * a snapshot of the current state. The listener observes all state changes that happen after
+     * the registration, including those triggered by {@link #reset()}; it never observes a state
+     * change that had happened before the registration, that information is available in the
+     * returned snapshot.
+     */
+    public StateSnapshot addStateChangeListener(StateChangeListener listener) {
+        checkNotNull(listener, "State change listener must be set");
+        notificationLock.lock();
+        try {
+            StateSnapshot snapshot = new StateSnapshot(stateChangeSequence.get(), state.get().id);
+            stateChangeListeners.add(listener);
+            return snapshot;
+        } finally {
+            notificationLock.unlock();
+        }
+    }
+
+    public int stateChangeListenerCount() {
+        return stateChangeListeners.size();
+    }
+
+    private void notifyStateChange(int previousState, int currentState) {
+        StateChange event;
+        notificationLock.lock();
+        try {
+            event = new StateChange(stateChangeSequence.incrementAndGet(), previousState, currentState);
+            for (StateChangeListener listener : stateChangeListeners) {
+                try {
+                    listener.onStateChange(event);
+                } catch (Exception e) {
+                    // consistent with `Callbacks.wrap`: a failing listener must not affect
+                    // other listeners or the circuit breaker state transition / reset
+                    LOG.tracef(e, "State change listener %s threw an exception", listener);
+                }
+            }
+        } finally {
+            notificationLock.unlock();
+        }
+    }
+
+    public static CircuitBreakerState toApiState(int state) {
+        return switch (state) {
+            case STATE_CLOSED -> CircuitBreakerState.CLOSED;
+            case STATE_OPEN -> CircuitBreakerState.OPEN;
+            case STATE_HALF_OPEN -> CircuitBreakerState.HALF_OPEN;
+            default -> throw new IllegalStateException("Unknown circuit breaker state " + state);
+        };
+    }
+
     // maintenance
 
     public int currentState() {
@@ -259,7 +354,18 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
     }
 
     public void reset() {
-        State newState = State.closed(rollingWindowSize, failureThreshold);
-        this.state.set(newState);
+        // a reset always replaces the current state with a fresh closed state, which means
+        // a reset while closed also clears the rolling window; only a reset from a non-closed
+        // state is a state change that the listeners are notified about
+        while (true) {
+            State currentState = state.get();
+            State newState = State.closed(rollingWindowSize, failureThreshold);
+            if (state.compareAndSet(currentState, newState)) {
+                if (currentState.id != STATE_CLOSED) {
+                    notifyStateChange(currentState.id, STATE_CLOSED);
+                }
+                return;
+            }
+        }
     }
 }

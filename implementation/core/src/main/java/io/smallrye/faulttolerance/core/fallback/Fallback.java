@@ -4,13 +4,14 @@ import static io.smallrye.faulttolerance.core.fallback.FallbackLogger.LOG;
 import static io.smallrye.faulttolerance.core.util.Preconditions.checkNotNull;
 
 import io.smallrye.faulttolerance.core.Completer;
+import io.smallrye.faulttolerance.core.DelegatingStrategy;
 import io.smallrye.faulttolerance.core.FailureContext;
 import io.smallrye.faulttolerance.core.FaultToleranceContext;
 import io.smallrye.faulttolerance.core.FaultToleranceStrategy;
 import io.smallrye.faulttolerance.core.Future;
 import io.smallrye.faulttolerance.core.util.ExceptionDecision;
 
-public class Fallback<V> implements FaultToleranceStrategy<V> {
+public class Fallback<V> implements FaultToleranceStrategy<V>, DelegatingStrategy {
     private final FaultToleranceStrategy<V> delegate;
     private final String description;
 
@@ -23,6 +24,11 @@ public class Fallback<V> implements FaultToleranceStrategy<V> {
         this.description = checkNotNull(description, "Fallback description must be set");
         this.fallback = checkNotNull(fallback, "Fallback function must be set");
         this.exceptionDecision = checkNotNull(exceptionDecision, "Exception decision must be set");
+    }
+
+    @Override
+    public FaultToleranceStrategy<?> delegate() {
+        return delegate;
     }
 
     @Override

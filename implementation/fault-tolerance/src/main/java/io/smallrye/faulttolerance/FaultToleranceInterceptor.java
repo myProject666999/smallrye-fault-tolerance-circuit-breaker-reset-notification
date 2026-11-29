@@ -69,7 +69,6 @@ import io.smallrye.faulttolerance.core.async.ThreadOffload;
 import io.smallrye.faulttolerance.core.async.ThreadOffloadEnabled;
 import io.smallrye.faulttolerance.core.bulkhead.Bulkhead;
 import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreaker;
-import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreakerEvents;
 import io.smallrye.faulttolerance.core.event.loop.EventLoop;
 import io.smallrye.faulttolerance.core.fallback.Fallback;
 import io.smallrye.faulttolerance.core.fallback.FallbackFunction;
@@ -346,11 +345,6 @@ public class FaultToleranceInterceptor {
                 specCompatibility.isOperationTrulyAsynchronous(operation));
 
         result.set(InvocationContext.class, invocationContext);
-
-        if (operation.hasCircuitBreaker() && operation.hasCircuitBreakerName()) {
-            result.registerEventHandler(CircuitBreakerEvents.StateTransition.class,
-                    cbMaintenance.stateTransitionEventHandler(operation.getCircuitBreakerName().value()));
-        }
 
         return result;
     }
